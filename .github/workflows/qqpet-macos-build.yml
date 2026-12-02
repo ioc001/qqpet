@@ -1,0 +1,76 @@
+name: 构建 QQPet macOS 安装包
+
+on:
+  push:
+    branches:
+      - build/qqpet-macos-2cc86a8
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            mach-arch: arm64
+            runner: macos-latest
+          - arch: x64
+            mach-arch: x86_64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2cc86a83d4f7ec7be5f97cd78a9d72e6442a8bb3
+          lfs: true
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: 安装锁定依赖
+        run: npm ci --no-audit --no-fund
+      - name: 构建 DMG
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          EXPECTED_ARCH: ${{ matrix.mach-arch }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          npm run dist -- --mac dmg "--$TARGET_ARCH" -c.mac.identity=- -c.mac.notarize=false
+      - name: 校验磁盘镜像和应用
+        env:
+          EXPECTED_ARCH: ${{ matrix.mach-arch }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          images=(dist/*.dmg)
+          test "${#images[@]}" -eq 1
+          image="${images[0]}"
+          hdiutil verify "$image"
+          mount_dir="$(mktemp -d)"
+          trap 'hdiutil detach "$mount_dir" >/dev/null 2>&1 || true; rmdir "$mount_dir" 2>/dev/null || true' EXIT
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" "$image"
+          app="$mount_dir/QQPet.app"
+          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+          binary_arch="$(lipo -archs "$app/Contents/MacOS/$executable")"
+          test "$binary_arch" = "$EXPECTED_ARCH"
+          test -s "$app/Contents/Resources/app.asar"
+          case "$(head -c 3 "$app/Contents/Resources/pet/reset/Adopt.swf")" in
+            FWS|CWS|ZWS) ;;
+            *) echo '领养资源缺失或仍是 Git LFS 指针' >&2; exit 1 ;;
+          esac
+          codesign --verify --deep --strict "$app"
+          echo "构建产物架构：$binary_arch"
+          shasum -a 256 "$image"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QQPet-macOS-${{ matrix.arch }}
+          path: dist/*.dmg
+          if-no-files-found: error
+          compression-level: 0
